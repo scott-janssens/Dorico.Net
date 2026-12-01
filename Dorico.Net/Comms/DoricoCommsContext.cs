@@ -8,6 +8,7 @@ using Lea;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.Net.WebSockets;
 using System.Reflection;
 using System.Text;
@@ -35,6 +36,8 @@ namespace DoricoNet.Comms;
 /// </remarks>
 /// <param name="doricoWebSocket">Dorico specific WebSocket object</param>
 /// <param name="eventAggregator">Event aggregator instance</param>
+[System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1001:Types that own disposable fields should be disposable",
+    Justification = "_sendLock's AvailableWaitHandle is never used, so it holds nothing that needs disposing.")]
 public partial class DoricoCommsContext(
     IClientWebSocketWrapper socket,
     IEventAggregator eventAggregator,
@@ -42,6 +45,14 @@ public partial class DoricoCommsContext(
 {
     private static readonly object statusLock = new();
     private readonly ConcurrentQueue<RequestInfo> _responseQueue = new();
+
+    // Held while a request (and its marker) is queued and sent, so the queue order matches the order the
+    // messages go out, and so there is never more than one socket send in progress.
+    private readonly SemaphoreSlim _sendLock = new(1, 1);
+
+    // Held by the receive thread while it matches a response to the queue, and by the handshake while it clears
+    // the queue.
+    private readonly Lock _queueLock = new();
     private readonly Dictionary<string, Type> _responseTypeMap = BuildResponseTypeMap();
 	private readonly JsonSerializerOptions _jsonSerializationOptions = CreateJsonOptions();
 	private static JsonSerializerOptions CreateJsonOptions()
@@ -81,6 +92,9 @@ public partial class DoricoCommsContext(
 
     [LoggerMessage(LogLevel.Information, "Request '{RequestType}' timed out.")]
     partial void LogRequestTimedOut(string requestType);
+
+    [LoggerMessage(LogLevel.Error, "Request '{RequestType}' could not be sent.")]
+    partial void LogRequestSendFailed(Exception exception, string requestType);
 
     #endregion
 
@@ -175,7 +189,7 @@ public partial class DoricoCommsContext(
             {
                 if (!item.IsAborted)
                 {
-                    item.ResetEvent.Set();
+                    Signal(item);
                 }
             }
 
@@ -211,50 +225,74 @@ public partial class DoricoCommsContext(
         Guard.IsNotNull(request, nameof(request));
         socket.AssertSocketOpen();
 
-        var sendBytes = Encoding.UTF8.GetBytes(request.Message);
-        var sendBuffer = new ArraySegment<byte>(sendBytes);
         var resetEvent = new ManualResetEvent(false);
         var requestInfo = new RequestInfo(request, resetEvent);
 
-        _responseQueue.Enqueue(requestInfo);
+        // The timeout covers the whole call: waiting for another request's send, this request's send, and the
+        // wait for the response.
+        var stopwatch = Stopwatch.StartNew();
+        TimeSpan Remaining() => timeout < 0
+            ? Timeout.InfiniteTimeSpan
+            : TimeSpan.FromMilliseconds(Math.Max(0, timeout - stopwatch.ElapsedMilliseconds));
 
         try
         {
-            await socket.SendAsync(sendBuffer, WebSocketMessageType.Text, true, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (Echo && !HideMessageTypes.Contains(request.MessageId))
+            if (!await _sendLock.WaitAsync(Remaining(), cancellationToken).ConfigureAwait(false))
             {
-                LogMessageSent(request.GetType(), request.Message);
+                throw new TimeoutException();
             }
 
-            var waitResult = WaitHandle.WaitAny([resetEvent, cancellationToken.WaitHandle], timeout);
+            // The lock is held until the send finishes, even if this caller stops waiting for it first, because a
+            // second send can't start while one is in progress.
+            var send = SendLockedAsync(request, requestInfo);
+            _ = send.ContinueWith(
+                t =>
+                {
+                    _ = t.Exception; // Observed here in case the caller has stopped waiting.
+                    _sendLock.Release();
+                },
+                CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+            await send.WaitAsync(Remaining(), cancellationToken).ConfigureAwait(false);
+
+            var waitResult = WaitHandle.WaitAny([resetEvent, cancellationToken.WaitHandle], Remaining());
 
             switch (waitResult)
             {
                 case WaitHandle.WaitTimeout:
                     requestInfo.IsTimedOut = true;
                     ((DoricoRequestBase)request).Abort();
-                    LogRequestTimedOut(requestInfo.GetType().Name);
+                    LogRequestTimedOut(request.GetType().Name);
                     break;
                 case 1:
                     requestInfo.IsCanceled = true;
                     ((DoricoRequestBase)request).Abort();
-                    LogRequestCanceled(requestInfo.GetType().Name);
+                    LogRequestCanceled(request.GetType().Name);
                     break;
                 default:
                     break;
             }
         }
-        catch (TaskCanceledException)
+        catch (TimeoutException)
+        {
+            // Timed out before the request was sent, or while it was being sent.
+            requestInfo.IsTimedOut = true;
+            ((DoricoRequestBase)request).Abort();
+            LogRequestTimedOut(request.GetType().Name);
+        }
+        catch (OperationCanceledException)
         {
             requestInfo.IsCanceled = true;
             ((DoricoRequestBase)request).Abort();
-            LogRequestCanceled(requestInfo.GetType().Name);
+            LogRequestCanceled(request.GetType().Name);
         }
-        catch
+        catch (Exception ex)
         {
+            // The send (of the request or its marker) failed. Don't let this entry take a later request's
+            // response.
+            requestInfo.IsCanceled = true;
             ((DoricoRequestBase)request).Abort();
+            LogRequestSendFailed(ex, request.GetType().Name);
         }
         finally
         {
@@ -264,29 +302,168 @@ public partial class DoricoCommsContext(
         return request.Response ?? request.ErrorResponse;
     }
 
+    private async Task SendLockedAsync(IDoricoRequest request, RequestInfo requestInfo)
+    {
+        await SendMarkerIfNeededAsync(request).ConfigureAwait(false);
+
+        // The caller gave up while the marker was being sent. Don't send the request: the caller has been told
+        // it was abandoned, and a command must not then run anyway.
+        if (requestInfo.IsCanceled || requestInfo.IsTimedOut)
+        {
+            return;
+        }
+
+        _responseQueue.Enqueue(requestInfo);
+
+        // Not the caller's token: cancelling a send part way through breaks the WebSocket. The caller's token
+        // still cancels the wait for the send and for the response.
+        await socket.SendAsync(Encoding.UTF8.GetBytes(request.Message), WebSocketMessageType.Text, true,
+            CancellationToken.None).ConfigureAwait(false);
+
+        // Logged under the lock, so the log shows messages in the order they were sent.
+        LogSent(request);
+    }
+
+    private void LogSent(IDoricoRequest request)
+    {
+        if (Echo && !HideMessageTypes.Contains(request.MessageId))
+        {
+            LogMessageSent(request.GetType(), request.Message);
+        }
+    }
+
+    // Responses carry no request ID, so after a request is abandoned there is no telling whether the next
+    // response of its type is a late answer to it or the answer to a newer request. A marker request with a
+    // different response type, sent in between, settles it: once the marker is answered, everything sent
+    // before it has either been answered or never will be.
+    private async Task SendMarkerIfNeededAsync(IDoricoRequest next)
+    {
+        // A disconnect empties the queue anyway.
+        if (next is DisconnectRequest)
+        {
+            return;
+        }
+
+        // Markers aren't sent during the handshake. The handshake runs one request at a time, so anything still
+        // queued is abandoned: drop it rather than let it take the next handshake response. The cost is that a
+        // late answer to an abandoned handshake request is taken as the answer to the new one.
+        if (next is ConnectRequest or ConnectWithSessionRequest or AcceptSessionTokenRequest)
+        {
+            // Entries only ever become abandoned, and new ones are only added under _sendLock (held here), so
+            // this can't clear one that something is waiting for. _queueLock stops the receive thread, which
+            // peeks and then dequeues, from dequeuing the new handshake entry in place of a cleared one.
+            lock (_queueLock)
+            {
+                if (_responseQueue.All(x => x.IsAborted))
+                {
+                    _responseQueue.Clear();
+                }
+            }
+
+            return;
+        }
+
+        // A marker is needed if an abandoned entry isn't already followed by one. A marker that was sent
+        // normally clears itself; one whose send failed is never answered, so it is as unsettled as an
+        // abandoned request.
+        var needsMarker = false;
+
+        foreach (var entry in _responseQueue)
+        {
+            if (entry.IsCanceled || entry.IsTimedOut)
+            {
+                needsMarker = true;
+            }
+            else if (entry.IsMarker)
+            {
+                needsMarker = false;
+            }
+        }
+
+        if (!needsMarker)
+        {
+            return;
+        }
+
+        // The marker's response type must differ from every abandoned entry's: otherwise one that is never
+        // answered would take the marker's answer and leave the marker in the queue, where it could stop an
+        // unprompted-type answer (status) reaching the request behind it. Both types being taken at once is
+        // unlikely; then settle for one that differs from the next request.
+        var taken = _responseQueue.Where(x => x.IsCanceled || x.IsTimedOut).Select(x => x.Request.ResponseType)
+            .Append(next.ResponseType)
+            .ToHashSet();
+
+        DoricoRequestBase marker =
+            !taken.Contains(typeof(VersionResponse)) ? new GetAppInfoRequest()
+            : !taken.Contains(typeof(CommandListResponse)) ? new GetCommandsRequest()
+            : next.ResponseType == typeof(VersionResponse) ? new GetCommandsRequest()
+            : new GetAppInfoRequest();
+
+        // Nothing waits for the marker's response.
+        var markerInfo = new RequestInfo(marker, null) { IsMarker = true };
+        _responseQueue.Enqueue(markerInfo);
+
+        try
+        {
+            // Not the caller's token: cancelling a send part way through breaks the WebSocket.
+            await socket.SendAsync(Encoding.UTF8.GetBytes(marker.Message), WebSocketMessageType.Text, true,
+                CancellationToken.None).ConfigureAwait(false);
+        }
+        catch
+        {
+            markerInfo.IsCanceled = true;
+            throw;
+        }
+
+        LogSent(marker);
+    }
+
     private void ResponseHandler(IEvent evt)
     {
         var response = (DoricoResponseBase)evt;
 
-        if (_responseQueue.TryPeek(out var requestInfo))
+        // Peeking and then dequeuing must not be split by the handshake clearing the queue.
+        lock (_queueLock)
         {
-            if (requestInfo.IsAborted)
+            if (response is not DoricoUnpromptedResponseBase)
             {
-                _responseQueue.TryDequeue(out _);
-                ResponseHandler(evt);
-                return;
+                // Dorico answers in the order it receives requests, so an abandoned request which this response
+                // can't be answering is never going to be answered.
+                while (_responseQueue.TryPeek(out var skipped) && skipped.IsAborted && !Answers(response, skipped))
+                {
+                    _responseQueue.TryDequeue(out _);
+                }
             }
-            else if (response is Response errorResponse && errorResponse.Code == "kError")
+
+            if (_responseQueue.TryPeek(out var requestInfo) && Answers(response, requestInfo))
             {
-                _responseQueue.TryDequeue(out _);
-                ((DoricoRequestBase)requestInfo.Request).SetErrorResponse(errorResponse);
-                requestInfo.ResetEvent.Set();
-            }
-            else if (requestInfo.Request.ResponseType == response.GetType())
-            {
-                _responseQueue.TryDequeue(out _);
-                ((DoricoRequestBase)requestInfo.Request).SetResponse(response);
-                requestInfo.ResetEvent.Set();
+                if (!requestInfo.IsAborted)
+                {
+                    _responseQueue.TryDequeue(out _);
+
+                    if (response is Response { Code: "kError" } errorResponse)
+                    {
+                        ((DoricoRequestBase)requestInfo.Request).SetErrorResponse(errorResponse);
+                    }
+                    else
+                    {
+                        ((DoricoRequestBase)requestInfo.Request).SetResponse(response);
+                    }
+
+                    Signal(requestInfo);
+                }
+                else if (response is not DoricoUnpromptedResponseBase)
+                {
+                    // A late answer to an abandoned request: discard it. An unprompted message can't be told
+                    // apart from a late answer, so those are left for the marker to settle.
+                    //
+                    // Known limitation: markers only protect requests sent after the abandonment. A request
+                    // already queued behind one that is never answered loses its answer here when it expects
+                    // the same response type (every command expects Response) or its answer is kError, and
+                    // then times out. Without request IDs in Dorico's responses this can't be told apart from
+                    // the far more common case of a late answer; the next request's marker recovers.
+                    _responseQueue.TryDequeue(out _);
+                }
             }
         }
 
@@ -300,6 +477,27 @@ public partial class DoricoCommsContext(
             eventAggregator.Publish(evt);
         }
     }
+
+    // The sender disposes the event as soon as it stops waiting, which can happen (on a timeout or cancel) after
+    // the receive thread has checked IsAborted. Letting that throw would end the receive loop.
+    private static void Signal(RequestInfo requestInfo)
+    {
+        try
+        {
+            requestInfo.ResetEvent?.Set();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Nothing is waiting any more.
+        }
+    }
+
+    // A marker is only answered by its own response type, never by kError: getappinfo and getcommands aren't
+    // expected to fail once connected, and a marker left in the queue (when an abandoned request of the same type
+    // took its answer) mustn't take the next request's kError.
+    private static bool Answers(DoricoResponseBase response, RequestInfo requestInfo)
+        => requestInfo.Request.ResponseType == response.GetType()
+            || (response is Response { Code: "kError" } && !requestInfo.IsMarker);
 
     private async Task<(WebSocketReceiveResult Response, string Content)> GetNextResponse(
         ArraySegment<byte> responseBuffer)
@@ -339,8 +537,8 @@ public partial class DoricoCommsContext(
 
         if (content.Contains("\"message\": \"status\"", StringComparison.Ordinal))
         {
-            if (!_responseQueue.TryPeek(out var requestInfo) || 
-                requestInfo!.Request.ResponseType != typeof(StatusResponse))
+            if (!_responseQueue.TryPeek(out var requestInfo) || requestInfo.IsAborted ||
+                requestInfo.Request.ResponseType != typeof(StatusResponse))
             {
                 // non requested status response are likely to be partial payloads.
                 // Apply these as a patch to the current status.
@@ -409,12 +607,18 @@ public partial class DoricoCommsContext(
         return map;
     }
 
-    private record RequestInfo(IDoricoRequest Request, ManualResetEvent ResetEvent)
+    private record RequestInfo(IDoricoRequest Request, ManualResetEvent? ResetEvent)
     {
-        public bool IsCanceled { get; set; }
+        // Set by the sending thread and read by the receive thread.
+        private volatile bool _isCanceled;
+        private volatile bool _isTimedOut;
 
-        public bool IsTimedOut { get; set; }
+        public bool IsCanceled { get => _isCanceled; set => _isCanceled = value; }
 
-        public bool IsAborted => IsCanceled || IsTimedOut;
+        public bool IsTimedOut { get => _isTimedOut; set => _isTimedOut = value; }
+
+        public bool IsMarker { get; init; }
+
+        public bool IsAborted => IsCanceled || IsTimedOut || IsMarker;
     }
 }
